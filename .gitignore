@@ -1,1 +1,14 @@
 .idea/
+
+# OpenTofu / Terragrunt. State is in GCS; these are local working files.
+.terragrunt-cache/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+# tfvars hold the project ID; commit only terraform.tfvars.example
+*.tfvars
+
+# Ansible (generated from tofu output)
+ansible/inventory.ini
