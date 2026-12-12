@@ -3,175 +3,239 @@
 AdGuard Home on an Always Free GCP `e2-micro` VM, reachable over DNS-over-TLS
 (port 853) so Android's **Private DNS** setting can use it.
 
-Total time: ~30 min. Cost: $0 if you stay within the free tier (see the cost traps below).
+- `infra/`: **OpenTofu** code for the VM, static IP and firewall, run through
+  **Terragrunt**, which also creates the state bucket.
+- `ansible/`: playbook that installs and configures AdGuard Home and the
+  Let's Encrypt certificate. No manual setup wizard is needed.
 
-## Free tier rules (read first)
+## Why OpenTofu, not Terraform
 
-The Always Free tier covers **one** `e2-micro` per month, only if **all** of these hold:
+On 2026-12-05 HashiCorp's CI was breached and release-signing secrets plus the
+`terraform-provider-google` CI credentials were exposed
+([HCSEC-2026-64](https://discuss.hashicorp.com/t/hcsec-2026-64-security-update-regarding-hashicorp-ci-systems-updated-december-9-2026/78844),
+[Aikido write-up](https://www.aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk)).
+So this repo:
 
-| Item | Free limit | Trap |
+- uses `tofu`, never HashiCorp's `terraform` binary. `infra/terragrunt.hcl` sets
+  `terraform_binary = "tofu"`, so Terragrunt can't pick `terraform` even if both are
+  installed. Terragrunt itself is made by Gruntwork, not HashiCorp;
+- gets the Google provider from registry.opentofu.org, which serves **OpenTofu's own
+  build** (`opentofu/terraform-provider-google`, signed with OpenTofu's key), not
+  HashiCorp's binaries;
+- pins it to **8.12.0**, published 2026-11-17, before the incident. The committed
+  `infra/.terraform.lock.hcl` hashes were checked against that release's SHA256SUMS;
+- runs `make init` with `-lockfile=readonly`, so no different provider can sneak in.
+
+**Don't run `tofu init -upgrade` or bump the provider** until HashiCorp confirms remediation.
+
+## Free tier rules
+
+The Always Free tier covers **one** `e2-micro` per month. The code enforces these rules:
+
+| Item | Free limit | In this repo |
 |---|---|---|
-| Region | `us-east1`, `us-central1`, `us-west1` only | Any other region is billed. From Europe, `us-east1` has the lowest latency. |
-| Disk | 30 GB **standard** persistent disk | The console defaults to *Balanced* disk, which is billed. Use `pd-standard`. |
-| Egress | 1 GB/month | DNS for one or two phones uses ~50–150 MB. Fine. |
-| External IPv4 | — | Google may charge ~$3/month for an in-use public IPv4. Watch the first bill. |
-
-The $300 / 90-day new-customer trial runs at the same time; Always Free continues after it ends.
+| Region | `us-east1`, `us-central1`, `us-west1` | Validated; default is `us-east1` (closest to Europe) |
+| Disk | 30 GB **standard** persistent disk per billing account | `pd-standard`, 10 GB (image minimum), leaving 20 GB for other projects |
+| Egress | 1 GB/month | DNS for a phone or two uses ~50–150 MB |
+| External IPv4 | — | Google may charge ~$3/month. Watch the first bill |
+| State bucket | 5 GB-months of Cloud Storage in `us-central1` | One state file of a few KB |
+| Secret Manager | 6 active secret versions, 10,000 accesses a month | 2 secrets; `make` keeps one version each |
 
 ---
 
-## 1. Account and project
+## 0. Tools
+
+```bash
+# Fedora: sudo dnf install opentofu ansible-core google-cloud-cli
+# Terragrunt: https://terragrunt.gruntwork.io/docs/getting-started/install/ (tested with 1.0.4)
+tofu version           # OpenTofu, not Terraform
+terragrunt --version
+ansible-playbook --version
+gcloud version
+```
+
+You also need an SSH key at `~/.ssh/id_ed25519.pub` (create one with `ssh-keygen -t ed25519`).
+
+## 1. GCP project
 
 1. Sign up at <https://cloud.google.com/free> and create a **billing account** (card required).
-2. **Budget alert**: Console → Billing → *Budgets & alerts* → Create budget → amount `1` (USD),
-   alerts at 50% / 100%. You'll get an email if anything starts costing money.
-3. Install the CLI (<https://cloud.google.com/sdk/docs/install>), then:
+2. Create a project and let OpenTofu use your credentials:
 
 ```bash
 gcloud auth login
+gcloud auth application-default login      # credentials for OpenTofu
 
-PROJECT=private-dns-$RANDOM          # must be globally unique
+PROJECT=private-dns-$RANDOM; echo $PROJECT  # must be globally unique
 gcloud projects create $PROJECT
-gcloud config set project $PROJECT
-
-gcloud billing accounts list         # copy the ACCOUNT_ID
+gcloud billing accounts list                # copy ACCOUNT_ID
 gcloud billing projects link $PROJECT --billing-account=<ACCOUNT_ID>
 
-gcloud services enable compute.googleapis.com
-gcloud config set compute/region us-east1
-gcloud config set compute/zone us-east1-b
+# OpenTofu reads the project number through this API (for the budget), so it must be
+# on before the first plan. OpenTofu enables everything else.
+gcloud services enable cloudresourcemanager.googleapis.com --project=$PROJECT
 ```
 
-## 2. Static IP and firewall
+The budget alert is created by OpenTofu in step 2 (see below), not by hand.
+
+## 2. Infrastructure
 
 ```bash
-# Static IP, so the address doesn't change when the VM restarts
-gcloud compute addresses create dns-ip
-gcloud compute addresses describe dns-ip --format='value(address)'   # note this IP
+cp infra/terraform.tfvars.example infra/terraform.tfvars
+# set project_id, owner, billing_account (the ACCOUNT_ID from step 1) and
+# ssh_source_ranges (your IPv4 as ["x.x.x.x/32"]; the example file shows how to find it)
 
-# Allow 80 (Let's Encrypt) and 853 (DNS-over-TLS) to VMs tagged dns-server.
-# Do NOT open 53.
-gcloud compute firewall-rules create allow-dot \
-  --network=default --direction=INGRESS --action=ALLOW \
-  --rules=tcp:80,tcp:853 --source-ranges=0.0.0.0/0 --target-tags=dns-server
+make label-project  # once: cost-allocation labels on the project itself
+make init           # first run: creates the state bucket (confirm with y), verifies the pinned provider
+make plan           # review: 13 to add (APIs, network, VM, service account, secrets, budget),
+                    # and Google's default RDP and SSH firewall rules imported and changed
+make apply          # applies exactly the reviewed plan
+make ip             # the static IP
 ```
 
-SSH (22) is already allowed on the `default` network.
+**State** is kept in the bucket `gs://<PROJECT>-tfstate` (prefix `private-dns`), not on
+your disk. Terragrunt creates it on the first `make init` (see `infra/terragrunt.hcl`):
+- OpenTofu doesn't manage the bucket, because it holds OpenTofu's own state;
+- it's in `us-central1`, which is in the Cloud Storage free tier;
+- versioning is on, so an older state can be restored;
+- uniform bucket-level access is on, and public access is blocked. Terragrunt can't set
+  the public access block itself, so an after-init hook enforces it with `gcloud`;
+- it carries the same cost-allocation labels, with `managed-by=terragrunt`;
+- the GCS backend locks the state while a plan or apply runs.
 
-## 3. VM
+Terragrunt runs OpenTofu from a copy in `infra/.terragrunt-cache/` (gitignored), where it
+generates `backend.tf`. Always go through `make` (or `terragrunt`), not plain `tofu` in `infra/`.
+
+This creates:
+- a static IP;
+- firewall rule `allow-dot`: only TCP 853 (DoT). No port 80, because the certificate
+  uses DNS-01 (see below). Port 53 stays closed;
+- Google's own `default-allow-rdp` rule (Windows remote desktop, 3389, open to the
+  internet) is adopted and kept **disabled**; re-enabling it shows up in `make plan`;
+- Google's own `default-allow-ssh` rule is adopted and narrowed from the whole internet to
+  `ssh_source_ranges`. The value is only in your gitignored `terraform.tfvars`. If your IP
+  changes, SSH (and `make deploy`) stops working until you update it; DNS isn't affected;
+- the e2-micro VM running Ubuntu 24.04 on a 10 GB disk, with your SSH key for user `ansible`;
+- the VM's own service account `dns-vm`, used instead of the Compute Engine default
+  account (which has Editor on the project). Its only permission is reading one secret;
+- two Secret Manager secrets, both empty until you add values (steps 3 and 4). The values
+  are never in the OpenTofu code or state:
+  - `duckdns-token`: the VM can read it;
+  - `adguard-admin-password`: only you can read it. Ansible reads it on your machine;
+- a **budget alert** for the project: emails the billing account's admins at 50% and 100%
+  of `budget_amount` a month (default 1, in your billing account's currency). It doesn't
+  stop spending; it tells you that something has started costing money.
+
+**Cost-allocation labels**: `app`, `environment`, `cost-center`, `managed-by` and `owner`
+are set on the VM, its boot disk, the static IP, both secrets, the state bucket and the project.
+Change them in `terraform.tfvars` (`labels`, `owner`). To group costs by them, use
+Billing → Reports → *Group by: Label*. Labels apply only to costs incurred after they're
+set. Firewall rules, enabled APIs, the service account and the budget can't carry labels,
+but they cost nothing.
+
+## 3. DuckDNS name
+
+Sign in at <https://www.duckdns.org> and create a subdomain, e.g. `myname`. Your hostname is
+`myname.duckdns.org`.
+
+Store the **token** shown at the top of the page in Secret Manager:
 
 ```bash
-gcloud compute instances create dns \
-  --machine-type=e2-micro \
-  --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
-  --boot-disk-size=30GB --boot-disk-type=pd-standard \
-  --address=dns-ip --tags=dns-server
+make duckdns-token    # paste the token at the prompt; it isn't echoed or kept in shell history
 ```
 
-Check SSH works (the first run creates an SSH key for you):
+You don't need to set the IP on duckdns.org: the playbook points the A record at the VM.
+
+## 4. AdGuard Home
+
+Put your personal settings in `ansible/group_vars/all/local.yml`. It's gitignored, so your
+domain, email and admin username stay out of git:
 
 ```bash
-gcloud compute ssh dns
+cp ansible/group_vars/all/local.yml.example ansible/group_vars/all/local.yml
 ```
 
-<details>
-<summary>Console instead of CLI</summary>
+```yaml
+dns_domain: myname.duckdns.org
+letsencrypt_email: you@example.com
+adguard_admin_user: admin   # AdGuard Home admin login
+```
 
-- VPC network → IP addresses → *Reserve external static IP* → region `us-east1`.
-- VPC network → Firewall → *Create firewall rule*: target tags `dns-server`,
-  source `0.0.0.0/0`, TCP `80,853`.
-- Compute Engine → VM instances → *Create instance*: region `us-east1`, series E2,
-  machine type `e2-micro`. Boot disk: *Change* → Ubuntu 24.04 LTS (x86/64),
-  disk type **Standard persistent disk**, 30 GB. Networking: network tag `dns-server`,
-  external IPv4 = the reserved static IP.
-</details>
-
-## 4. Domain name
-
-You need a hostname with an A record pointing to the static IP.
-
-- **Own domain**: in your DNS provider, add `A  dns.example.com → <static-ip>`.
-- **No domain?** Get a free subdomain at <https://www.duckdns.org>: sign in, create one
-  (e.g. `myname-dns`) and set its IP to `<static-ip>`. Your hostname is `myname-dns.duckdns.org`.
-
-Wait until it resolves:
+Shared settings (upstreams, blocklists, the AdGuard Home version with its checksum) are in
+`ansible/group_vars/all/main.yml`, which is committed.
 
 ```bash
-dig +short dns.example.com     # must print <static-ip>
+make adguard-password   # generates a random 32-character admin password into Secret Manager
+make deploy
 ```
 
-## 5. Install
+The playbook:
+1. checks the variables, reads the admin password from Secret Manager, and sets the
+   DuckDNS A record to the VM's IP if it differs;
+2. frees port 53 from `systemd-resolved`;
+3. gets a Let's Encrypt certificate with the **DNS-01** challenge (details below) and installs
+   a renewal hook that restarts AdGuard Home;
+4. installs AdGuard Home from its GitHub release, verified against a pinned SHA-256;
+5. does the initial setup through the API. The admin UI listens only on `127.0.0.1:3001` on the VM;
+6. resets the admin login if the password in Secret Manager or `adguard_admin_user` changed;
+7. enables DoT on 853 (DoH/DoQ off), sets the upstreams and optimistic cache, and adds blocklists.
 
-From this directory:
+**How the certificate works.** Let's Encrypt asks for proof that you control the name.
+With DNS-01, certbot's `--manual` mode calls `/etc/letsencrypt/duckdns-hook.sh`
+(from `ansible/templates/`). The hook:
+- sets a TXT record through DuckDNS's API;
+- waits until DuckDNS's nameserver serves it, then lets Let's Encrypt check it;
+- clears the record afterwards.
+
+No inbound port is needed, and no third-party certbot plugin is installed.
+
+**Where the DuckDNS token lives.** Only in Secret Manager. Every DuckDNS call (the A record,
+the certificate TXT record) goes through `/usr/local/sbin/duckdns-update` on the VM. That
+script reads the token with the VM's service account at that moment, so it never touches
+the VM's disk and never passes through Ansible. Tokens go to `curl` through stdin, so they
+don't show in `ps`.
+
+Any process on the VM can ask the metadata server for the service account's credentials,
+and those credentials can read the token. So if the VM is ever compromised, regenerate the
+token on duckdns.org and run `make duckdns-token` again.
+
+**Where the admin password lives.** Only in Secret Manager.
+- **How Ansible gets it:** the playbook reads it once per run on your machine, with your
+  own `gcloud` login, and hides it from the output. It never sits in an environment
+  variable or a file, and the VM can't read it.
+- **What AdGuard Home keeps:** only a bcrypt hash of it.
+- **Rotating it:** run `make adguard-password`, then `make deploy`. AdGuard Home has no
+  API for changing the password, so when the login is rejected, the playbook writes
+  the username and the new hash into `AdGuardHome.yaml` and restarts AdGuard Home. That's the reset method
+  AdGuard's own docs describe. If you change the password in the UI instead, the next
+  `make deploy` resets it to the one in Secret Manager.
+
+It's idempotent: edit `group_vars/all/main.yml` or `local.yml` and run `make deploy` again to apply changes.
+
+**Admin UI:** run `make tunnel`, then open <http://localhost:3000>. Log in as your
+`adguard_admin_user`, with the password from `make adguard-password-show`.
+
+## 5. Test from your computer
 
 ```bash
-gcloud compute scp setup.sh dns:~
-gcloud compute ssh dns --command='sudo ./setup.sh dns.example.com you@example.com'
+openssl s_client -connect myname.duckdns.org:853 -servername myname.duckdns.org </dev/null | grep -E 'Verify return|subject='
+
+# kdig is in the knot-dnsutils / knot package
+kdig +tls @myname.duckdns.org example.com          # → a real IP
+kdig +tls @myname.duckdns.org doubleclick.net      # → 0.0.0.0 (blocked)
 ```
 
-The script:
-- allows ports 80 and 853 in the VM's own iptables (on GCP this is a no-op safety net;
-  the VPC firewall rule from step 2 is what matters)
-- frees port 53 from `systemd-resolved`
-- installs AdGuard Home and a Let's Encrypt certificate. The certificate renews
-  automatically, and AdGuard Home restarts after each renewal.
-
-*Optional:* the VM has 1 GB RAM. If you plan to add many large blocklists, add swap:
-
-```bash
-gcloud compute ssh dns --command='sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile && echo "/swapfile none swap sw 0 0" | sudo tee -a /etc/fstab'
-```
-
-## 6. Configure AdGuard Home
-
-1. Open an SSH tunnel and keep it running:
-   ```bash
-   gcloud compute ssh dns -- -N -L 3000:127.0.0.1:3000
-   ```
-2. Browse to <http://localhost:3000> and complete the setup wizard:
-   - **Admin Web Interface**: listen on `127.0.0.1`, port `3000`. It's then reachable
-     only through the tunnel, and port 80 stays free for certbot.
-   - **DNS server**: All interfaces, port `53`. This is safe because port 53 is blocked
-     from outside.
-   - Set a strong admin username and password.
-3. Log in again at <http://localhost:3000> → **Settings → Encryption settings**:
-   - ✅ Enable Encryption
-   - Server name: `dns.example.com`
-   - HTTPS port: `0` (disabled) · DNS-over-TLS port: `853` · DNS-over-QUIC port: `0`
-   - Certificates → *Set a certificates file path*: `/etc/letsencrypt/live/dns.example.com/fullchain.pem`
-   - Private key → *Set a private key file*: `/etc/letsencrypt/live/dns.example.com/privkey.pem`
-   - Save. The certificate should show as valid.
-4. **Settings → DNS settings** → Upstream DNS servers, e.g.:
-   ```
-   https://dns.quad9.net/dns-query
-   https://cloudflare-dns.com/dns-query
-   ```
-   Choose *Parallel requests* and enable *Optimistic caching*, then Apply. Caching matters
-   here: the server is in the US, so cached answers save the round trip to upstream.
-5. **Filters → DNS blocklists** → Add blocklist → Choose from the list, e.g.
-   *AdGuard DNS filter* (default), *OISD Big*, *HaGeZi's Multi PRO*.
-   More lists block more but also break more sites, so start with a few.
-
-## 7. Test from your computer
-
-```bash
-# TLS handshake on 853 works and the cert matches
-openssl s_client -connect dns.example.com:853 -servername dns.example.com </dev/null | grep -E 'Verify return|subject='
-
-# Queries over DoT (kdig is in the knot-dnsutils / knot package)
-kdig +tls @dns.example.com example.com          # → a real IP
-kdig +tls @dns.example.com doubleclick.net      # → 0.0.0.0 (blocked)
-```
-
-## 8. Android
+## 6. Android
 
 Settings → **Network & internet** → **Private DNS** → *Private DNS provider hostname*
-→ `dns.example.com` → Save.
+→ `myname.duckdns.org` → Save.
 (Samsung: Settings → Connections → More connection settings → Private DNS.)
 
-To check it works, browse a few sites, then open AdGuard Home → **Query Log**. Your
-phone's queries should appear there. <https://d3ward.github.io/toolz/adblock> gives a
-quick blocking score.
+To check it works from the phone:
+1. Browse a few sites. In the admin UI (`make tunnel`), **Query Log** should show the
+   phone's queries, with ad and tracker domains marked as blocked.
+2. In the phone's browser, open `doubleclick.net`. It should fail to load, because
+   AdGuard Home answers `0.0.0.0` for it.
+3. **Dashboard** shows the totals: queries and the share blocked.
 
 > ⚠️ With a hostname set, Android does **not** fall back to another resolver. If the
 > server is down, the phone has no internet until you set Private DNS back to *Automatic*.
@@ -182,26 +246,50 @@ quick blocking score.
 
 | What | How |
 |---|---|
-| Cert renewal | Automatic (certbot timer). Test: `sudo certbot renew --dry-run` |
-| OS security updates | Automatic (unattended-upgrades). Occasionally run `sudo apt upgrade && sudo reboot` |
-| AdGuard Home updates | When the admin UI shows an update banner, click Update |
-| Costs | Console → Billing → *Reports*. Should stay at $0 apart from a possible IPv4 charge |
-| Backup config | `gcloud compute scp dns:/opt/AdGuardHome/AdGuardHome.yaml .` (file is root-only: copy it to `~` with sudo first) |
+| Cert renewal | Automatic (certbot timer, DNS-01 through the same hook). Test: `ssh ansible@<ip> sudo certbot renew --dry-run` |
+| DuckDNS token changed | `make duckdns-token`. The VM uses the new version immediately. Older versions are destroyed, which keeps you within the free tier's 6 active versions |
+| Rotate the admin password | `make adguard-password && make deploy` |
+| Rename the admin user | Change `adguard_admin_user` in `local.yml`, then `make deploy` (rewritten like a password reset) |
+| OS security updates | Automatic (unattended-upgrades) |
+| AdGuard Home upgrade | Set `adguard_version` and `adguard_sha256` (from the release's `checksums.txt`), then `make deploy` |
+| Config changes | Edit `ansible/group_vars/all/main.yml` (shared) or `local.yml` (personal), then `make deploy` |
+| Costs | Console → Billing → *Reports* |
+| Tear down | `make destroy` |
+
+To restore an older state, list the versions with
+`gcloud storage ls -a gs://<PROJECT>-tfstate/private-dns/` and copy the wanted generation
+back over `default.tfstate`.
 
 ## Troubleshooting
 
 | Symptom | Check |
 |---|---|
-| `openssl` / `kdig` times out on 853 | `gcloud compute firewall-rules list`: `allow-dot` exists, and the VM has tag `dns-server` (`gcloud compute instances describe dns --format='value(tags.items)'`) |
-| `setup.sh` fails at certbot | `dig +short <domain>` must return the static IP, and port 80 must be allowed by `allow-dot` |
-| Android: "Couldn't connect" | `sudo ss -tlnp \| grep 853`. If nothing is listening, encryption isn't enabled or saved in AdGuard Home |
-| AdGuard Home won't start | `sudo journalctl -u AdGuardHome -n 50`. Usually a port 53 conflict or a wrong cert path |
-| Unexpected charges | Disk type must be `pd-standard`, region must be one of the three US ones, and only one VM may run |
+| `make init` hash mismatch | Expected if you ran `terraform` instead of `tofu`: HashiCorp's zips have different hashes. Use `tofu` |
+| `make apply`: credentials error | `gcloud auth application-default login` |
+| `make plan`: Cloud Resource Manager API disabled | Enable it once: `gcloud services enable cloudresourcemanager.googleapis.com --project=<PROJECT>` |
+| `make apply`: permission denied on the budget | Creating a budget needs Billing Account Administrator (or Costs Manager) on the billing account |
+| `make init`: can't create the bucket | The Cloud Storage API must be on: `gcloud services enable storage.googleapis.com` |
+| State lock error | Usually another plan/apply still running: retry with `terragrunt --working-dir infra apply -lock-timeout=90s tfplan`. Never `force-unlock` a lock you didn't create |
+| Odd Terragrunt errors after editing config | Delete `infra/.terragrunt-cache/` and run `make init` again |
+| `make deploy`: SSH refused | Wait ~1 min after `apply`; check `ssh ansible@$(make -s ip)` |
+| `make deploy` / `ssh`: connection times out | Your IP probably changed. Update `ssh_source_ranges` in `infra/terraform.tfvars`, then `make plan` and `make apply` |
+| Playbook: fails at "Check required variables" | `ansible/group_vars/all/local.yml` must exist and set `dns_domain` (ending in `.duckdns.org`), `letsencrypt_email` and `adguard_admin_user`. If it says `gcp_project`, regenerate the inventory: `make inventory` |
+| Playbook: "Read the admin password" fails | Run `make adguard-password`. Your own `gcloud` login must be active (`gcloud auth login`) |
+| Playbook: "Can't read secret duckdns-token" | Run `make duckdns-token`. Check access: `gcloud secrets get-iam-policy duckdns-token` should list `dns-vm@…` |
+| Playbook: "Point the DuckDNS A record" prints `KO` | Wrong token, or the subdomain isn't on your DuckDNS account. Fix it with `make duckdns-token` |
+| Playbook: certbot fails | `ssh ansible@<ip> sudo tail -50 /var/log/letsencrypt/letsencrypt.log`. "TXT record not visible" means DuckDNS was slow: re-run `make deploy` |
+| Playbook: 401 or 403 after the password reset | AdGuard Home blocks logins for 15 minutes after 5 failed attempts. Wait, then run `make deploy` again |
+| Android: "Couldn't connect" | `kdig` test above; `ssh ansible@<ip> sudo journalctl -u AdGuardHome -n 50` |
 
 ## Next: lock it down to your devices
 
 Right now anyone who learns your hostname can use your resolver. AdGuard Home can
-identify clients by subdomain (`phone.dns.example.com`) and allow only known ones
+identify clients by subdomain (`phone.myname.duckdns.org`) and allow only known ones
 (Settings → DNS settings → Access settings → Allowed clients). This needs a wildcard
-certificate `*.dns.example.com`, which certbot obtains through a DNS-01 challenge with
-your DNS provider's plugin.
+certificate `*.myname.duckdns.org`, which DNS-01 can now issue.
+
+DuckDNS limitation: it holds **one** TXT value per subdomain. So one certificate can't
+cover both `myname.duckdns.org` and `*.myname.duckdns.org`, because Let's Encrypt would
+need two TXT values at once. Use a wildcard-only certificate, and give every device a
+client subdomain such as `phone.myname.duckdns.org`. DuckDNS resolves every name under
+`myname` to the same IP.
