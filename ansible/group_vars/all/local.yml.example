@@ -3,3 +3,8 @@
 dns_domain: myname.duckdns.org   # your DuckDNS name; the playbook sets its A record to the VM
 letsencrypt_email: you@example.com  # Let's Encrypt expiry and account notices
 adguard_admin_user: admin        # AdGuard Home admin login; letters, digits, . _ -
+# Devices allowed to use the resolver. Each connects as <id>.<dns_domain>, e.g.
+# phone.myname.duckdns.org in Android's Private DNS; anything else is refused.
+# Lowercase letters, digits and -.
+adguard_client_ids:
+  - phone

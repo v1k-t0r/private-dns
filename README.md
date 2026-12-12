@@ -148,7 +148,7 @@ You don't need to set the IP on duckdns.org: the playbook points the A record at
 ## 4. AdGuard Home
 
 Put your personal settings in `ansible/group_vars/all/local.yml`. It's gitignored, so your
-domain, email and admin username stay out of git:
+domain, email, admin username and device names stay out of git:
 
 ```bash
 cp ansible/group_vars/all/local.yml.example ansible/group_vars/all/local.yml
@@ -158,6 +158,8 @@ cp ansible/group_vars/all/local.yml.example ansible/group_vars/all/local.yml
 dns_domain: myname.duckdns.org
 letsencrypt_email: you@example.com
 adguard_admin_user: admin   # AdGuard Home admin login
+adguard_client_ids:         # devices allowed to use the resolver (see "Allowed devices")
+  - phone
 ```
 
 Shared settings (upstreams, blocklists, the AdGuard Home version with its checksum) are in
@@ -172,12 +174,14 @@ The playbook:
 1. checks the variables, reads the admin password from Secret Manager, and sets the
    DuckDNS A record to the VM's IP if it differs;
 2. frees port 53 from `systemd-resolved`;
-3. gets a Let's Encrypt certificate with the **DNS-01** challenge (details below) and installs
-   a renewal hook that restarts AdGuard Home;
+3. gets a Let's Encrypt **wildcard** certificate for `*.<dns_domain>` with the **DNS-01**
+   challenge (details below), and installs a renewal hook that restarts AdGuard Home;
 4. installs AdGuard Home from its GitHub release, verified against a pinned SHA-256;
 5. does the initial setup through the API. The admin UI listens only on `127.0.0.1:3001` on the VM;
 6. resets the admin login if the password in Secret Manager or `adguard_admin_user` changed;
-7. enables DoT on 853 (DoH/DoQ off), sets the upstreams and optimistic cache, and adds blocklists.
+7. enables DoT on 853 (DoH/DoQ off), allows only the devices in `adguard_client_ids`, sets
+   the upstreams and optimistic cache, and adds blocklists;
+8. checks, from the VM, that the certificate is valid for your first device's hostname.
 
 **How the certificate works.** Let's Encrypt asks for proof that you control the name.
 With DNS-01, certbot's `--manual` mode calls `/etc/letsencrypt/duckdns-hook.sh`
@@ -211,23 +215,35 @@ token on duckdns.org and run `make duckdns-token` again.
 
 It's idempotent: edit `group_vars/all/main.yml` or `local.yml` and run `make deploy` again to apply changes.
 
+**Dry run:** `make check` shows what `make deploy` would change, without changing anything:
+file diffs on the VM, plus *Would …* tasks that print the current and wanted AdGuard Home
+settings (TLS, allowed clients, upstreams, blocklists) and the DuckDNS A record. It needs a
+VM that was deployed once. If a login reset is pending, it stops after reporting that.
+
 **Admin UI:** run `make tunnel`, then open <http://localhost:3000>. Log in as your
 `adguard_admin_user`, with the password from `make adguard-password-show`.
 
 ## 5. Test from your computer
 
+Use a device hostname, `<client-id>.myname.duckdns.org`: the bare name is refused.
+
 ```bash
-openssl s_client -connect myname.duckdns.org:853 -servername myname.duckdns.org </dev/null | grep -E 'Verify return|subject='
+# -verify_hostname makes openssl check the name, as Android does; without it,
+# "Verify return code: 0" only means the chain is trusted
+openssl s_client -connect phone.myname.duckdns.org:853 -servername phone.myname.duckdns.org \
+  -verify_hostname phone.myname.duckdns.org </dev/null 2>/dev/null | grep 'Verify return code'
+# → Verify return code: 0 (ok)
 
 # kdig is in the knot-dnsutils / knot package
-kdig +tls @myname.duckdns.org example.com          # → a real IP
-kdig +tls @myname.duckdns.org doubleclick.net      # → 0.0.0.0 (blocked)
+kdig +tls @phone.myname.duckdns.org example.com          # → a real IP
+kdig +tls @phone.myname.duckdns.org doubleclick.net      # → 0.0.0.0 (blocked)
+kdig +tls @myname.duckdns.org example.com                # → REFUSED (no ClientID)
 ```
 
 ## 6. Android
 
 Settings → **Network & internet** → **Private DNS** → *Private DNS provider hostname*
-→ `myname.duckdns.org` → Save.
+→ `phone.myname.duckdns.org` (the device's ClientID, then your DuckDNS name) → Save.
 (Samsung: Settings → Connections → More connection settings → Private DNS.)
 
 To check it works from the phone:
@@ -249,10 +265,11 @@ To check it works from the phone:
 | Cert renewal | Automatic (certbot timer, DNS-01 through the same hook). Test: `ssh ansible@<ip> sudo certbot renew --dry-run` |
 | DuckDNS token changed | `make duckdns-token`. The VM uses the new version immediately. Older versions are destroyed, which keeps you within the free tier's 6 active versions |
 | Rotate the admin password | `make adguard-password && make deploy` |
+| Add or remove a device | Edit `adguard_client_ids` in `local.yml`, then `make deploy` (see "Allowed devices") |
 | Rename the admin user | Change `adguard_admin_user` in `local.yml`, then `make deploy` (rewritten like a password reset) |
 | OS security updates | Automatic (unattended-upgrades) |
 | AdGuard Home upgrade | Set `adguard_version` and `adguard_sha256` (from the release's `checksums.txt`), then `make deploy` |
-| Config changes | Edit `ansible/group_vars/all/main.yml` (shared) or `local.yml` (personal), then `make deploy` |
+| Config changes | Edit `ansible/group_vars/all/main.yml` (shared) or `local.yml` (personal), `make check` to preview, then `make deploy` |
 | Costs | Console → Billing → *Reports* |
 | Tear down | `make destroy` |
 
@@ -273,23 +290,35 @@ back over `default.tfstate`.
 | Odd Terragrunt errors after editing config | Delete `infra/.terragrunt-cache/` and run `make init` again |
 | `make deploy`: SSH refused | Wait ~1 min after `apply`; check `ssh ansible@$(make -s ip)` |
 | `make deploy` / `ssh`: connection times out | Your IP probably changed. Update `ssh_source_ranges` in `infra/terraform.tfvars`, then `make plan` and `make apply` |
-| Playbook: fails at "Check required variables" | `ansible/group_vars/all/local.yml` must exist and set `dns_domain` (ending in `.duckdns.org`), `letsencrypt_email` and `adguard_admin_user`. If it says `gcp_project`, regenerate the inventory: `make inventory` |
+| Playbook: fails at "Check required variables" | `ansible/group_vars/all/local.yml` must exist and set `dns_domain` (ending in `.duckdns.org`), `letsencrypt_email`, `adguard_admin_user` and a non-empty `adguard_client_ids`. If it says `gcp_project`, regenerate the inventory: `make inventory` |
 | Playbook: "Read the admin password" fails | Run `make adguard-password`. Your own `gcloud` login must be active (`gcloud auth login`) |
 | Playbook: "Can't read secret duckdns-token" | Run `make duckdns-token`. Check access: `gcloud secrets get-iam-policy duckdns-token` should list `dns-vm@…` |
 | Playbook: "Point the DuckDNS A record" prints `KO` | Wrong token, or the subdomain isn't on your DuckDNS account. Fix it with `make duckdns-token` |
 | Playbook: certbot fails | `ssh ansible@<ip> sudo tail -50 /var/log/letsencrypt/letsencrypt.log`. "TXT record not visible" means DuckDNS was slow: re-run `make deploy` |
 | Playbook: 401 or 403 after the password reset | AdGuard Home blocks logins for 15 minutes after 5 failed attempts. Wait, then run `make deploy` again |
-| Android: "Couldn't connect" | `kdig` test above; `ssh ansible@<ip> sudo journalctl -u AdGuardHome -n 50` |
+| Android: "Couldn't connect" | Private DNS must be `<client-id>.<dns_domain>`, with the ID in `adguard_client_ids`. Then the `kdig` test above; `ssh ansible@<ip> sudo journalctl -u AdGuardHome -n 50` |
+| `kdig` / a device gets `REFUSED` | No or unknown ClientID: use `<id>.<dns_domain>` with an ID from `adguard_client_ids`, and `make deploy` after changing the list |
 
-## Next: lock it down to your devices
+## Allowed devices
 
-Right now anyone who learns your hostname can use your resolver. AdGuard Home can
-identify clients by subdomain (`phone.myname.duckdns.org`) and allow only known ones
-(Settings → DNS settings → Access settings → Allowed clients). This needs a wildcard
-certificate `*.myname.duckdns.org`, which DNS-01 can now issue.
+Only listed devices get answers; everything else is refused. Each device connects as
+`<client-id>.<dns_domain>`, e.g. `phone.myname.duckdns.org`, and AdGuard Home reads the
+first part as the device's **ClientID**. DuckDNS resolves every name under `myname` to the
+VM, so no DNS change is needed per device.
 
-DuckDNS limitation: it holds **one** TXT value per subdomain. So one certificate can't
-cover both `myname.duckdns.org` and `*.myname.duckdns.org`, because Let's Encrypt would
-need two TXT values at once. Use a wildcard-only certificate, and give every device a
-client subdomain such as `phone.myname.duckdns.org`. DuckDNS resolves every name under
-`myname` to the same IP.
+- **Add or remove a device:** edit `adguard_client_ids` in `local.yml`, then `make deploy`.
+  Then set the device's Private DNS to `<id>.<dns_domain>`. The playbook manages the list
+  (Settings → DNS settings → Access settings → *Allowed clients*), so manual edits there are
+  undone by the next deploy.
+- **Per-device names and stats** (optional): Settings → Client settings → add a client with
+  the ClientID as its identifier.
+- **The ClientID isn't a password.** It's sent in clear text at the start of the TLS
+  connection (SNI). It keeps out scanners and strangers who learn your hostname, not
+  someone watching your traffic.
+
+**Why the certificate is wildcard-only.** A device using `phone.myname.duckdns.org` checks
+the certificate for that exact name, so the certificate is `*.myname.duckdns.org`. DuckDNS
+holds **one** TXT value per subdomain, and Let's Encrypt would need two at once to also
+cover `myname.duckdns.org`, so the bare name isn't in the certificate. Nothing uses it: it's
+refused anyway. AdGuard Home's TLS settings show a warning that the certificate doesn't
+match its server name (the bare name); that's expected and harmless.

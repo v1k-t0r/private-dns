@@ -8,12 +8,17 @@
 # both {{ duckdns_subdomain }}.duckdns.org and *.{{ duckdns_subdomain }}.duckdns.org.
 set -eu
 
+# For *.name certbot may pass the domain with or without "*."; the TXT record
+# is _acme-challenge.name either way.
+domain=${CERTBOT_DOMAIN:-}
+domain=${domain#\*.}
+
 case "${1:-}" in
   auth)
     resp=$({{ duckdns_update }} "txt=$CERTBOT_VALIDATION")
     [ "$resp" = OK ] || { echo "DuckDNS TXT update failed: $resp" >&2; exit 1; }
     tries=0
-    until dig +short TXT "_acme-challenge.$CERTBOT_DOMAIN" @ns1.duckdns.org | grep -qF -- "$CERTBOT_VALIDATION"; do
+    until dig +short TXT "_acme-challenge.$domain" @ns1.duckdns.org | grep -qF -- "$CERTBOT_VALIDATION"; do
       tries=$((tries + 1))
       [ "$tries" -ge 30 ] && { echo "TXT record not visible after 5 minutes" >&2; exit 1; }
       sleep 10
