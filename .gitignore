@@ -10,5 +10,7 @@ tfplan
 # tfvars hold the project ID; commit only terraform.tfvars.example
 *.tfvars
 
-# Ansible (generated from tofu output)
+# Ansible: inventory is generated from tofu output; local.yml holds personal
+# settings (dns_domain, letsencrypt_email, adguard_admin_user)
 ansible/inventory.ini
+ansible/group_vars/all/local.yml

@@ -1,0 +1,30 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# certbot --manual DNS-01 hook for DuckDNS (no third-party certbot plugin).
+#   auth:    set the TXT record, wait until DuckDNS's nameserver serves it
+#   cleanup: clear the TXT record
+# The DuckDNS token comes from Secret Manager, via {{ duckdns_update }}.
+# DuckDNS holds a single TXT value per subdomain, so one certificate can't cover
+# both {{ duckdns_subdomain }}.duckdns.org and *.{{ duckdns_subdomain }}.duckdns.org.
+set -eu
+
+case "${1:-}" in
+  auth)
+    resp=$({{ duckdns_update }} "txt=$CERTBOT_VALIDATION")
+    [ "$resp" = OK ] || { echo "DuckDNS TXT update failed: $resp" >&2; exit 1; }
+    tries=0
+    until dig +short TXT "_acme-challenge.$CERTBOT_DOMAIN" @ns1.duckdns.org | grep -qF -- "$CERTBOT_VALIDATION"; do
+      tries=$((tries + 1))
+      [ "$tries" -ge 30 ] && { echo "TXT record not visible after 5 minutes" >&2; exit 1; }
+      sleep 10
+    done
+    sleep 30 # let DuckDNS's other nameservers catch up before Let's Encrypt checks
+    ;;
+  cleanup)
+    {{ duckdns_update }} "txt=removed&clear=true" > /dev/null
+    ;;
+  *)
+    echo "usage: $0 auth|cleanup" >&2
+    exit 2
+    ;;
+esac

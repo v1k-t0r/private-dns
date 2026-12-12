@@ -1,0 +1,5 @@
+# Personal settings, kept out of git. Copy to local.yml (gitignored) and edit:
+#   cp local.yml.example local.yml
+dns_domain: myname.duckdns.org   # your DuckDNS name; the playbook sets its A record to the VM
+letsencrypt_email: you@example.com  # Let's Encrypt expiry and account notices
+adguard_admin_user: admin        # AdGuard Home admin login; letters, digits, . _ -

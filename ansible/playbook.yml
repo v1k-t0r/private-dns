@@ -1,0 +1,349 @@
+---
+# AdGuard Home + Let's Encrypt, serving DNS-over-TLS on 853 for Android Private DNS.
+# Idempotent: safe to re-run after changing group_vars/all/ (main.yml, local.yml).
+- name: Private DNS (AdGuard Home over DoT)
+  hosts: dns
+  become: true
+
+  vars:
+    agh_dir: /opt/AdGuardHome
+    # The first-run wizard listens on 0.0.0.0:3000. The admin UI is moved to
+    # 127.0.0.1:3001: AdGuard Home checks that the new address is free while the
+    # wizard still holds 3000, so 127.0.0.1:3000 fails with "address already in use".
+    agh_wizard_port: 3000
+    agh_web_port: 3001
+    agh_wizard_api: "http://127.0.0.1:{{ agh_wizard_port }}/control"
+    agh_api: "http://127.0.0.1:{{ agh_web_port }}/control"
+    cert_dir: "/etc/letsencrypt/live/{{ dns_domain }}"
+    # myname for myname.duckdns.org (and for dns.myname.duckdns.org)
+    duckdns_subdomain: "{{ dns_domain | regex_replace('\\.duckdns\\.org$', '') | split('.') | last }}"
+    duckdns_hook: /etc/letsencrypt/duckdns-hook.sh
+    duckdns_update: /usr/local/sbin/duckdns-update
+
+  # Basic auth for every AdGuard Home API call, with the password from Secret Manager.
+  module_defaults:
+    ansible.builtin.uri:
+      url_username: "{{ adguard_admin_user }}"
+      url_password: "{{ adguard_admin_password }}"
+      force_basic_auth: true
+
+  pre_tasks:
+    - name: Check required variables
+      ansible.builtin.assert:
+        that:
+          - (dns_domain | default('')) is match('^([a-z0-9-]+\.)+duckdns\.org$')
+          - (letsencrypt_email | default('')) | length > 0
+          - (adguard_admin_user | default('')) is match('^[A-Za-z0-9._-]+$')
+          - gcp_project is defined
+        fail_msg: >-
+          Set dns_domain (a *.duckdns.org name), letsencrypt_email and
+          adguard_admin_user (letters, digits, . _ -) in group_vars/all/local.yml
+          (copy local.yml.example; it's gitignored), and generate the inventory
+          with `make inventory`.
+        quiet: true
+
+    # Runs on your machine (lookups always do), with your gcloud login. Read once
+    # here; a plain variable would call gcloud again for every API request.
+    - name: Read the admin password from Secret Manager
+      ansible.builtin.set_fact:
+        adguard_admin_password: >-
+          {{ lookup('ansible.builtin.pipe',
+                    'gcloud secrets versions access latest --verbosity=error'
+                    ~ ' --secret=' ~ (adguard_admin_password_secret | quote)
+                    ~ ' --project=' ~ (gcp_project | quote)) }}
+      no_log: true
+
+    - name: Check the admin password
+      ansible.builtin.assert:
+        that: adguard_admin_password | length >= 8
+        fail_msg: "Secret {{ adguard_admin_password_secret }} is empty or too short: run `make adguard-password`."
+        quiet: true
+      no_log: true
+
+    - name: Install certbot and the tools the DuckDNS scripts use
+      ansible.builtin.apt:
+        name: [certbot, curl, bind9-dnsutils, python3, apache2-utils] # apache2-utils: htpasswd
+        update_cache: true
+        cache_valid_time: 3600
+
+    # --- DuckDNS A record ------------------------------------------------------
+    # The token never passes through Ansible: this script reads it from Secret
+    # Manager on the VM, each time it runs.
+    - name: Install the DuckDNS update script
+      ansible.builtin.template:
+        src: duckdns-update.sh.j2
+        dest: "{{ duckdns_update }}"
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Read the DuckDNS A record
+      ansible.builtin.command: dig +short A {{ dns_domain | quote }} @ns1.duckdns.org
+      register: duckdns_a
+      changed_when: false
+
+    - name: Point the DuckDNS A record at this VM
+      when: ansible_host not in duckdns_a.stdout_lines
+      ansible.builtin.command: "{{ duckdns_update }} ip={{ ansible_host }}"
+      register: duckdns_a_update
+      failed_when: duckdns_a_update.rc != 0 or duckdns_a_update.stdout != 'OK'
+      changed_when: true
+
+  tasks:
+    # --- Port 53 -----------------------------------------------------------
+    - name: Create resolved drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Stop systemd-resolved's stub listener so AdGuard Home can bind port 53
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/adguardhome.conf
+        content: |
+          [Resolve]
+          DNSStubListener=no
+        mode: "0644"
+      notify: Restart systemd-resolved
+
+    - name: Let the host resolve via the VPC resolver directly, independent of AdGuard Home
+      ansible.builtin.file:
+        src: /run/systemd/resolve/resolv.conf
+        dest: /etc/resolv.conf
+        state: link
+        force: true
+      notify: Restart systemd-resolved
+
+    - name: Apply resolver changes now
+      ansible.builtin.meta: flush_handlers
+
+    # --- Certificate (DNS-01 via DuckDNS: no inbound port needed) -------------
+    - name: Install the DuckDNS DNS-01 hook
+      ansible.builtin.template:
+        src: duckdns-hook.sh.j2
+        dest: "{{ duckdns_hook }}"
+        owner: root
+        group: root
+        mode: "0700"
+
+    # certbot saves the hooks in the renewal config, so renewals use DNS-01 too.
+    - name: Obtain Let's Encrypt certificate (DNS-01)
+      ansible.builtin.command: >-
+        certbot certonly --manual --preferred-challenges dns
+        --manual-auth-hook '{{ duckdns_hook }} auth'
+        --manual-cleanup-hook '{{ duckdns_hook }} cleanup'
+        --non-interactive --agree-tos
+        -m {{ letsencrypt_email | quote }} -d {{ dns_domain | quote }}
+      args:
+        creates: "{{ cert_dir }}/fullchain.pem"
+
+    - name: Restart AdGuard Home after each certificate renewal
+      ansible.builtin.copy:
+        dest: /etc/letsencrypt/renewal-hooks/deploy/adguardhome.sh
+        content: |
+          #!/bin/sh
+          systemctl restart AdGuardHome
+        mode: "0755"
+
+    # --- AdGuard Home ------------------------------------------------------
+    - name: Download AdGuard Home (pinned checksum) {{ adguard_version }}
+      ansible.builtin.get_url:
+        url: "https://github.com/AdguardTeam/AdGuardHome/releases/download/{{ adguard_version }}/AdGuardHome_linux_amd64.tar.gz"
+        dest: "/opt/AdGuardHome_{{ adguard_version }}_linux_amd64.tar.gz"
+        checksum: "sha256:{{ adguard_sha256 }}"
+        mode: "0644"
+
+    - name: Unpack AdGuard Home
+      ansible.builtin.unarchive:
+        src: "/opt/AdGuardHome_{{ adguard_version }}_linux_amd64.tar.gz"
+        dest: /opt
+        remote_src: true
+        creates: "{{ agh_dir }}/.installed-{{ adguard_version }}"
+      notify: Restart AdGuard Home
+
+    - name: Record installed version
+      ansible.builtin.copy:
+        dest: "{{ agh_dir }}/.installed-{{ adguard_version }}"
+        content: ""
+        mode: "0644"
+
+    - name: Install AdGuard Home as a systemd service
+      ansible.builtin.command: "{{ agh_dir }}/AdGuardHome -s install"
+      args:
+        creates: /etc/systemd/system/AdGuardHome.service
+
+    - name: Ensure AdGuard Home is enabled and running
+      ansible.builtin.systemd:
+        name: AdGuardHome
+        state: started
+        enabled: true
+
+    - name: Check whether initial setup was done
+      ansible.builtin.stat:
+        path: "{{ agh_dir }}/AdGuardHome.yaml"
+      register: agh_config
+
+    - name: Initial setup (replaces the web wizard)
+      when: not agh_config.stat.exists
+      block:
+        - name: Wait for the setup wizard
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: "{{ agh_wizard_port }}"
+            timeout: 60
+
+        - name: Submit initial configuration
+          ansible.builtin.uri:
+            url: "{{ agh_wizard_api }}/install/configure"
+            method: POST
+            body_format: json
+            body:
+              # Admin UI only on localhost: reach it via an SSH tunnel (make tunnel).
+              web: { ip: 127.0.0.1, port: "{{ agh_web_port }}" }
+              # All interfaces; port 53 is closed in the cloud firewall.
+              dns: { ip: 0.0.0.0, port: 53 }
+              username: "{{ adguard_admin_user }}"
+              password: "{{ adguard_admin_password }}"
+          no_log: true
+          changed_when: true
+
+    - name: Wait for the API
+      ansible.builtin.uri:
+        url: "{{ agh_api }}/status"
+        status_code: [200, 401]
+      register: agh_status
+      until: agh_status.status in [200, 401]
+      retries: 20
+      delay: 3
+
+    # 401 = the login changed: a new password in Secret Manager
+    # (`make adguard-password`) or a new adguard_admin_user in local.yml.
+    # AdGuard Home has no API for either, so write the username and the new
+    # bcrypt hash into its config, as AdGuard's own docs describe for a reset.
+    - name: Reset the admin login to adguard_admin_user and the Secret Manager password
+      when: agh_status.status == 401
+      block:
+        - name: Hash the new password
+          ansible.builtin.command:
+            cmd: htpasswd -niBC 10 {{ adguard_admin_user | quote }} # -i: password from stdin, not argv
+            stdin: "{{ adguard_admin_password }}"
+            stdin_add_newline: false
+          register: agh_htpasswd
+          changed_when: false
+          no_log: true
+
+        - name: Stop AdGuard Home (it rewrites its config on exit)
+          ansible.builtin.systemd:
+            name: AdGuardHome
+            state: stopped
+
+        - name: Write the username and hash into the users section
+          ansible.builtin.replace:
+            path: "{{ agh_dir }}/AdGuardHome.yaml"
+            # after/before are matched without MULTILINE, so anchor on the newline, not ^
+            after: '\nusers:\n'
+            before: '\nauth_attempts:'
+            regexp: '^(\s+- name:\s*).*\n(\s+password:\s*).*$'
+            replace: '\g<1>{{ adguard_admin_user }}\n\g<2>{{ agh_htpasswd.stdout.split(":", 1)[1] }}'
+          no_log: true
+
+        - name: Start AdGuard Home
+          ansible.builtin.systemd:
+            name: AdGuardHome
+            state: started
+
+        - name: Wait for the API with the new password
+          ansible.builtin.uri:
+            url: "{{ agh_api }}/status"
+          register: agh_status
+          until: agh_status.status == 200
+          retries: 20
+          delay: 3
+
+    # --- DNS-over-TLS ------------------------------------------------------
+    - name: Read TLS settings
+      ansible.builtin.uri:
+        url: "{{ agh_api }}/tls/status"
+      register: tls_status
+
+    - name: Enable DNS-over-TLS on 853 (HTTPS/DoH and DoQ off)
+      vars:
+        tls_wanted:
+          enabled: true
+          server_name: "{{ dns_domain }}"
+          force_https: false
+          port_https: 0
+          port_dns_over_tls: 853
+          port_dns_over_quic: 0
+          certificate_path: "{{ cert_dir }}/fullchain.pem"
+          private_key_path: "{{ cert_dir }}/privkey.pem"
+      when: (tls_status.json | combine(tls_wanted)) != tls_status.json
+      ansible.builtin.uri:
+        url: "{{ agh_api }}/tls/configure"
+        method: POST
+        body_format: json
+        body: "{{ tls_wanted }}"
+      changed_when: true
+
+    # --- Upstreams and cache ------------------------------------------------
+    - name: Read DNS settings
+      ansible.builtin.uri:
+        url: "{{ agh_api }}/dns_info"
+      register: dns_info
+
+    - name: Configure upstreams and cache
+      vars:
+        dns_wanted:
+          upstream_dns: "{{ adguard_upstream_dns }}"
+          upstream_mode: "{{ adguard_upstream_mode }}"
+          cache_optimistic: "{{ adguard_cache_optimistic }}"
+      when: (dns_info.json | combine(dns_wanted)) != dns_info.json
+      ansible.builtin.uri:
+        url: "{{ agh_api }}/dns_config"
+        method: POST
+        body_format: json
+        body: "{{ dns_wanted }}"
+      changed_when: true
+
+    # --- Blocklists ----------------------------------------------------------
+    - name: Read filter lists
+      ansible.builtin.uri:
+        url: "{{ agh_api }}/filtering/status"
+      register: filtering
+
+    - name: Add blocklists
+      ansible.builtin.uri:
+        url: "{{ agh_api }}/filtering/add_url"
+        method: POST
+        body_format: json
+        body: { name: "{{ item.name }}", url: "{{ item.url }}", whitelist: false }
+        timeout: 120 # AdGuard Home downloads the list before answering
+      loop: "{{ adguard_blocklists }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.url not in ((filtering.json.filters or []) | map(attribute='url') | list)
+      changed_when: true
+
+  post_tasks:
+    - name: Flush pending restarts before the final check
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check DNS-over-TLS is listening
+      ansible.builtin.wait_for:
+        port: 853
+        timeout: 30
+
+    - name: Next step
+      ansible.builtin.debug:
+        msg: "Done. On Android: Settings → Network & internet → Private DNS → {{ dns_domain }}"
+
+  handlers:
+    - name: Restart systemd-resolved
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: restarted
+
+    - name: Restart AdGuard Home
+      ansible.builtin.systemd:
+        name: AdGuardHome
+        state: restarted

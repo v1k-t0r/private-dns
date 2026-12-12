@@ -1,0 +1,35 @@
+# Shared settings (committed). Personal values, dns_domain and letsencrypt_email,
+# go in local.yml next to this file, which is gitignored: copy local.yml.example.
+# Don't define them here: Ansible loads this directory alphabetically, so a value
+# in main.yml would override local.yml.
+
+# Secret Manager secret with the DuckDNS token (`make duckdns-token` adds it).
+# The VM reads it with its own service account whenever it updates DuckDNS
+# (A record, certificate challenge); it is never stored on the VM or passed
+# through Ansible. Must match `tofu output duckdns_token_secret`.
+duckdns_token_secret: duckdns-token
+
+# Admin login for the AdGuard Home UI/API. The username (adguard_admin_user) is
+# in local.yml. The password lives only in Secret Manager (`make adguard-password`
+# generates it); the playbook reads it on your machine with your gcloud login,
+# and resets AdGuard Home to both if they changed.
+# Must match `tofu output adguard_admin_password_secret`.
+adguard_admin_password_secret: adguard-admin-password
+
+# Pinned release + checksum (from the release's checksums.txt). To upgrade,
+# change both together.
+adguard_version: v1.0.2
+adguard_sha256: 65272303eebdbf85f12a752e3c6e779c2761aa77f98ee03f9ff20134314fec2c
+
+adguard_upstream_dns:
+  - https://dns.quad9.net/dns-query
+  - https://cloudflare-dns.com/dns-query
+adguard_upstream_mode: parallel   # fastest_addr | load_balance | parallel
+adguard_cache_optimistic: true
+
+# AdGuard DNS filter is enabled by AdGuard Home's install already.
+adguard_blocklists:
+  - name: OISD Big
+    url: https://big.oisd.nl/
+  - name: HaGeZi Multi PRO
+    url: https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt

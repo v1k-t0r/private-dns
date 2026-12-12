@@ -1,0 +1,30 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Calls the DuckDNS update API for {{ duckdns_subdomain }}.duckdns.org and prints its answer (OK or KO).
+#   duckdns-update 'ip=203.0.113.10'          set the A record
+#   duckdns-update 'txt=<value>'              set the TXT record
+#   duckdns-update 'txt=removed&clear=true'   clear the TXT record
+# The token is read from Secret Manager ({{ duckdns_token_secret }}) with the VM's own
+# service account each time, so it is never stored on this machine. The access token
+# and the DuckDNS token go to curl via stdin, so they never show up in `ps`.
+set -eu
+
+md=http://metadata.google.internal/computeMetadata/v1
+meta() { curl -fsS --max-time 10 -H 'Metadata-Flavor: Google' "$md/$1"; }
+json() { python3 -c "import base64, json, sys; d = json.load(sys.stdin); $1"; }
+
+access=$(meta instance/service-accounts/default/token | json 'print(d["access_token"])')
+project=$(meta project/project-id)
+
+if ! token=$(printf 'header = "Authorization: Bearer %s"\n' "$access" |
+  curl -fsS --max-time 30 -K - \
+    "https://secretmanager.googleapis.com/v1/projects/$project/secrets/{{ duckdns_token_secret }}/versions/latest:access" |
+  json 'print(base64.b64decode(d["payload"]["data"]).decode().strip())'); then
+  echo "Can't read secret {{ duckdns_token_secret }}: add the token with 'make duckdns-token'" >&2
+  exit 1
+fi
+[ -n "$token" ] || { echo "Secret {{ duckdns_token_secret }} is empty" >&2; exit 1; }
+
+printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&%s"\n' \
+  {{ duckdns_subdomain | quote }} "$token" "$1" |
+  curl -fsS --max-time 30 -K -
