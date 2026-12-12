@@ -8,6 +8,8 @@ resource "google_project_service" "this" {
     "cloudresourcemanager.googleapis.com", # reading the project number (enable it by hand before the first plan)
     "compute.googleapis.com",
     "iam.googleapis.com",           # the VM's own service account
+    "logging.googleapis.com",       # the VM's daily health check writes here
+    "monitoring.googleapis.com",    # uptime check and alerts
     "secretmanager.googleapis.com", # the DuckDNS token
   ])
   service            = each.value
@@ -117,7 +119,7 @@ resource "google_compute_instance" "dns" {
   }
 
   # Its own account instead of the Compute Engine default one (which has Editor):
-  # it can read the DuckDNS token secret and nothing else.
+  # it can read the DuckDNS token secret and write log entries, nothing else.
   service_account {
     email  = google_service_account.dns_vm.email
     scopes = ["cloud-platform"] # access is limited by IAM, not by scopes

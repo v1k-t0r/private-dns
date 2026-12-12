@@ -35,6 +35,9 @@
       port_dns_over_quic: 0
       certificate_path: "{{ cert_dir }}/fullchain.pem"
       private_key_path: "{{ cert_dir }}/privkey.pem"
+    # /tls/status leaves out ports that are 0, so fill those in before comparing;
+    # otherwise every run sees a difference and re-posts the TLS settings.
+    tls_current: "{{ {'port_https': 0, 'port_dns_over_quic': 0} | combine(tls_status.json) }}"
     dns_wanted:
       upstream_dns: "{{ adguard_upstream_dns }}"
       upstream_mode: "{{ adguard_upstream_mode }}"
@@ -90,7 +93,8 @@
 
     - name: Install certbot and the tools the DuckDNS scripts use
       ansible.builtin.apt:
-        name: [certbot, curl, bind9-dnsutils, python3, apache2-utils] # apache2-utils: htpasswd
+        # apache2-utils: htpasswd; knot-dnsutils: kdig for the health check
+        name: [certbot, curl, bind9-dnsutils, python3, apache2-utils, knot-dnsutils]
         update_cache: true
         cache_valid_time: 3600
 
@@ -324,15 +328,15 @@
       check_mode: false
 
     - name: Would change the DNS-over-TLS settings
-      when: ansible_check_mode and (tls_status.json | combine(tls_wanted)) != tls_status.json
+      when: ansible_check_mode and (tls_current | combine(tls_wanted)) != tls_current
       ansible.builtin.debug:
         msg:
-          current: "{{ tls_status.json | dict2items | selectattr('key', 'in', tls_wanted.keys() | list) | items2dict }}"
+          current: "{{ tls_current | dict2items | selectattr('key', 'in', tls_wanted.keys() | list) | items2dict }}"
           wanted: "{{ tls_wanted }}"
       changed_when: true
 
     - name: Enable DNS-over-TLS on 853 (HTTPS/DoH and DoQ off)
-      when: not ansible_check_mode and (tls_status.json | combine(tls_wanted)) != tls_status.json
+      when: not ansible_check_mode and (tls_current | combine(tls_wanted)) != tls_current
       ansible.builtin.uri:
         url: "{{ agh_api }}/tls/configure"
         method: POST
@@ -429,6 +433,59 @@
       when: not ansible_check_mode and item.url not in ((filtering.json.filters or []) | map(attribute='url') | list)
       changed_when: true
 
+    # --- Daily health check -----------------------------------------------------
+    # Alerts by e-mail through Cloud Logging when the certificate is about to
+    # expire or a real DoT query fails (see the script and infra/monitoring.tf).
+    - name: Install the DNS health check
+      ansible.builtin.template:
+        src: dns-health-check.sh.j2
+        dest: /usr/local/sbin/dns-health-check
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the health check service and daily timer
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        content: "{{ item.content }}"
+        mode: "0644"
+      loop:
+        - name: dns-health-check.service
+          content: |
+            [Unit]
+            Description=DNS-over-TLS health check (reports to Cloud Logging)
+            After=network-online.target AdGuardHome.service
+            Wants=network-online.target
+
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/dns-health-check
+        - name: dns-health-check.timer
+          content: |
+            [Unit]
+            Description=Daily DNS-over-TLS health check
+
+            [Timer]
+            OnCalendar=daily
+            RandomizedDelaySec=1h
+            Persistent=true
+
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      register: health_check_units
+
+    # In a dry run the unit files above aren't written yet, so there's no timer to
+    # enable; their creation already shows as a change.
+    - name: Enable the daily health check
+      when: not (ansible_check_mode and health_check_units is changed)
+      ansible.builtin.systemd:
+        name: dns-health-check.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
   post_tasks:
     - name: Flush pending restarts before the final check
       ansible.builtin.meta: flush_handlers
@@ -454,6 +511,11 @@
       until: cert_check.rc == 0
       retries: 5
       delay: 3
+      changed_when: false
+
+    # Also proves the VM can write to Cloud Logging, so the alert path works.
+    - name: Run the health check once
+      ansible.builtin.command: systemctl start dns-health-check.service
       changed_when: false
 
     - name: Next step

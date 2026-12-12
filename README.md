@@ -40,6 +40,7 @@ The Always Free tier covers **one** `e2-micro` per month. The code enforces thes
 | External IPv4 | — | Google may charge ~$3/month. Watch the first bill |
 | State bucket | 5 GB-months of Cloud Storage in `us-central1` | One state file of a few KB |
 | Secret Manager | 6 active secret versions, 10,000 accesses a month | 2 secrets; `make` keeps one version each |
+| Monitoring and Logging | 1M uptime-check executions a month; 50 GiB of logs; alerting unbilled before 2027-09-01 | ~26k executions, one log line a day (see "When the server is down") |
 
 ---
 
@@ -81,13 +82,15 @@ The budget alert is created by OpenTofu in step 2 (see below), not by hand.
 
 ```bash
 cp infra/terraform.tfvars.example infra/terraform.tfvars
-# set project_id, owner, billing_account (the ACCOUNT_ID from step 1) and
-# ssh_source_ranges (your IPv4 as ["x.x.x.x/32"]; the example file shows how to find it)
+# set project_id, owner, billing_account (the ACCOUNT_ID from step 1),
+# ssh_source_ranges (your IPv4 as ["x.x.x.x/32"]; the example file shows how to find it),
+# alert_email and dns_check_hostname (a device name, <client-id>.<dns_domain>)
 
 make label-project  # once: cost-allocation labels on the project itself
 make init           # first run: creates the state bucket (confirm with y), verifies the pinned provider
-make plan           # review: 13 to add (APIs, network, VM, service account, secrets, budget),
-                    # and Google's default RDP and SSH firewall rules imported and changed
+make plan           # review: 20 to add (APIs, network, VM, service account and its permissions,
+                    # secrets, monitoring, budget), and Google's default RDP and SSH firewall
+                    # rules imported and changed
 make apply          # applies exactly the reviewed plan
 make ip             # the static IP
 ```
@@ -116,17 +119,20 @@ This creates:
   changes, SSH (and `make deploy`) stops working until you update it; DNS isn't affected;
 - the e2-micro VM running Ubuntu 24.04 on a 10 GB disk, with your SSH key for user `ansible`;
 - the VM's own service account `dns-vm`, used instead of the Compute Engine default
-  account (which has Editor on the project). Its only permission is reading one secret;
+  account (which has Editor on the project). Its only permissions: reading the DuckDNS token
+  secret, and writing log entries (for the daily health check);
 - two Secret Manager secrets, both empty until you add values (steps 3 and 4). The values
   are never in the OpenTofu code or state:
   - `duckdns-token`: the VM can read it;
   - `adguard-admin-password`: only you can read it. Ansible reads it on your machine;
+- **monitoring with e-mail alerts** to `alert_email` (see "When the server is down" below);
 - a **budget alert** for the project: emails the billing account's admins at 50% and 100%
   of `budget_amount` a month (default 1, in your billing account's currency). It doesn't
   stop spending; it tells you that something has started costing money.
 
 **Cost-allocation labels**: `app`, `environment`, `cost-center`, `managed-by` and `owner`
-are set on the VM, its boot disk, the static IP, both secrets, the state bucket and the project.
+are set on the VM, its boot disk, the static IP, both secrets, the monitoring resources
+(uptime check, alert policies, e-mail channel), the state bucket and the project.
 Change them in `terraform.tfvars` (`labels`, `owner`). To group costs by them, use
 Billing → Reports → *Group by: Label*. Labels apply only to costs incurred after they're
 set. Firewall rules, enabled APIs, the service account and the budget can't carry labels,
@@ -181,7 +187,8 @@ The playbook:
 6. resets the admin login if the password in Secret Manager or `adguard_admin_user` changed;
 7. enables DoT on 853 (DoH/DoQ off), allows only the devices in `adguard_client_ids`, sets
    the upstreams and optimistic cache, and adds blocklists;
-8. checks, from the VM, that the certificate is valid for your first device's hostname.
+8. checks, from the VM, that the certificate is valid for your first device's hostname;
+9. installs the daily health check (see "When the server is down") and runs it once.
 
 **How the certificate works.** Let's Encrypt asks for proof that you control the name.
 With DNS-01, certbot's `--manual` mode calls `/etc/letsencrypt/duckdns-hook.sh`
@@ -234,7 +241,8 @@ openssl s_client -connect phone.myname.duckdns.org:853 -servername phone.myname.
   -verify_hostname phone.myname.duckdns.org </dev/null 2>/dev/null | grep 'Verify return code'
 # → Verify return code: 0 (ok)
 
-# kdig is in the knot-dnsutils / knot package
+# kdig is in the knot-dnsutils / knot package. It sends the @hostname as SNI, so the
+# ClientID arrives. Plain +tls doesn't verify the certificate; add +tls-ca for that.
 kdig +tls @phone.myname.duckdns.org example.com          # → a real IP
 kdig +tls @phone.myname.duckdns.org doubleclick.net      # → 0.0.0.0 (blocked)
 kdig +tls @myname.duckdns.org example.com                # → REFUSED (no ClientID)
@@ -255,6 +263,59 @@ To check it works from the phone:
 
 > ⚠️ With a hostname set, Android does **not** fall back to another resolver. If the
 > server is down, the phone has no internet until you set Private DNS back to *Automatic*.
+> See "When the server is down" below.
+
+## When the server is down
+
+The server recovers from the common failures on its own: AdGuard Home restarts within 10 s if
+it crashes (`Restart=always`), GCP live-migrates the VM during host maintenance and restarts it
+if it crashes, and OS updates never reboot it unattended. For the rest, you get an e-mail at
+`alert_email` before you'd notice on the phone:
+
+| Alert | Catches | How |
+|---|---|---|
+| *DoT port 853 unreachable* | VM down, AdGuard Home down, a bad deploy, billing suspended, **DuckDNS down or pointing elsewhere** | Uptime check from 3 regions every 5 min, by hostname (`dns_check_hostname`); fires when 2+ regions fail for 10 min |
+| *daily health check failed* | **Certificate renewal failing** (under 14 days left; certbot renews at 30), certificate or allow-list problems, AdGuard Home not answering | `dns-health-check` on the VM (a short shell script, `ansible/templates/dns-health-check.sh.j2`), daily: one real DoT query as your first device with `kdig`, verifying the certificate like Android, plus an expiry check with `openssl`. Writes to Cloud Logging (`dns-health`) with `gcloud`; an ERROR entry triggers the alert |
+
+Both cost nothing: uptime checks are free up to 1M executions a month per project (this is
+~26k), and Google doesn't bill alerting before 2027-09-01; after that, uptime-metric policies
+stay free and log-match conditions return no billed points.
+
+### Check that it all works
+
+After a deploy, or whenever you want to be sure:
+
+```bash
+# Drift: the VM matches the playbook when this reports changed=0
+make check
+
+# The health check's last result, and when it runs next
+ssh ansible@$(make -s ip) 'sudo journalctl -u dns-health-check -n 3 -o cat; systemctl list-timers dns-health-check.timer'
+
+# Run it now (exit status 0 = healthy; the result is also logged)
+ssh ansible@$(make -s ip) sudo systemctl start dns-health-check
+
+# Its entries in Cloud Logging: INFO when healthy, ERROR triggers the alert
+gcloud logging read 'logName="projects/<PROJECT>/logs/dns-health"' --project=<PROJECT> --limit=5 --freshness=7d
+
+# Monitoring resources
+gcloud monitoring uptime list-configs --project=<PROJECT>
+gcloud alpha monitoring policies list --project=<PROJECT> --format='table(displayName,enabled)'
+```
+
+In the Console: **Monitoring → Uptime checks** shows the pass rate per region, **Monitoring →
+Alerting** the policies and any open incidents.
+
+**Test the alert e-mail end to end** (once, after the first deploy): write a fake failure. You
+should get an e-mail within a few minutes; the incident closes itself after 2 days.
+
+```bash
+gcloud logging write dns-health "TEST: ignore, checking the alert e-mail" --severity=ERROR --project=<PROJECT>
+```
+
+**On the phone:** install a Quick Settings tile app for Private DNS (several open-source ones
+are on F-Droid; most need a one-time `adb` permission grant). Then switching to *Automatic*
+during an outage, and back afterwards, is one tap instead of a trip through Settings.
 
 ---
 
@@ -296,6 +357,7 @@ back over `default.tfstate`.
 | Playbook: "Point the DuckDNS A record" prints `KO` | Wrong token, or the subdomain isn't on your DuckDNS account. Fix it with `make duckdns-token` |
 | Playbook: certbot fails | `ssh ansible@<ip> sudo tail -50 /var/log/letsencrypt/letsencrypt.log`. "TXT record not visible" means DuckDNS was slow: re-run `make deploy` |
 | Playbook: 401 or 403 after the password reset | AdGuard Home blocks logins for 15 minutes after 5 failed attempts. Wait, then run `make deploy` again |
+| No alert e-mails arrive | Check spam; Console → Monitoring → Alerting shows the policies and incidents. The deploy's "Run the health check once" fails if the VM can't write logs |
 | Android: "Couldn't connect" | Private DNS must be `<client-id>.<dns_domain>`, with the ID in `adguard_client_ids`. Then the `kdig` test above; `ssh ansible@<ip> sudo journalctl -u AdGuardHome -n 50` |
 | `kdig` / a device gets `REFUSED` | No or unknown ClientID: use `<id>.<dns_domain>` with an ID from `adguard_client_ids`, and `make deploy` after changing the list |
 

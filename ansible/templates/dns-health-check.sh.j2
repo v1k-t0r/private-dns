@@ -1,0 +1,48 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Daily DNS health check, run by dns-health-check.timer.
+#
+# Makes one real DNS-over-TLS query the way a phone does: SNI and certificate
+# hostname {{ adguard_client_ids[0] }}.<dns_domain>, chain verified, and
+# example.com must resolve. Also fails when the certificate has under
+# {{ health_cert_min_days }} days left: renewal is failing (certbot renews at 30).
+#
+# The result goes to Cloud Logging (log "dns-health") with the VM's service
+# account; an ERROR entry triggers the "daily health check failed" alert e-mail
+# (infra/monitoring.tf).
+set -u
+
+host={{ (adguard_client_ids[0] ~ '.' ~ dns_domain) | quote }}
+cert={{ (cert_dir ~ '/fullchain.pem') | quote }}
+min_days={{ health_cert_min_days | int }}
+problems=""
+
+# kdig verifies the chain and that the certificate matches $host, as Android does.
+out=$(kdig +tls-ca +tls-hostname="$host" +tls-sni="$host" @127.0.0.1 -p 853 \
+  example.com A +timeout=10 +retry=1 2>&1)
+if ! printf '%s\n' "$out" | grep -q 'status: NOERROR' ||
+  printf '%s\n' "$out" | grep -q 'ANSWER: 0;'; then
+  problems="DoT query for example.com as $host failed: $(printf '%s\n' "$out" |
+    grep -E 'status:|WARNING:|ERROR:' | head -n 2 | tr '\n' ' ')"
+fi
+
+if ! openssl x509 -in "$cert" -noout -checkend $((min_days * 86400)) > /dev/null 2>&1; then
+  problems="${problems:+$problems; }certificate expires within $min_days days (or is unreadable): renewal is failing, see /var/log/letsencrypt/letsencrypt.log"
+fi
+
+if [ -n "$problems" ]; then
+  severity=ERROR
+  message=$problems
+else
+  severity=INFO
+  message="OK: example.com resolves over DoT as $host; certificate valid until $(openssl x509 -in "$cert" -noout -enddate | cut -d= -f2)"
+fi
+echo "$severity: $message"
+
+# gcloud ships with Google's Ubuntu images and uses the VM's service account.
+# Full path: snaps aren't on systemd's default PATH.
+if ! /snap/bin/gcloud logging write dns-health "$message" --severity="$severity" --quiet --verbosity=error; then
+  echo "could not write to Cloud Logging" >&2
+  exit 2
+fi
+[ "$severity" = INFO ]

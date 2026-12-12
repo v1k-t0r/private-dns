@@ -33,3 +33,7 @@ adguard_blocklists:
     url: https://big.oisd.nl/
   - name: HaGeZi Multi PRO
     url: https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt
+
+# Daily health check (dns-health-check on the VM): alert when the certificate has
+# fewer days left than this. certbot renews at 30, so this means renewal failed.
+health_cert_min_days: 14

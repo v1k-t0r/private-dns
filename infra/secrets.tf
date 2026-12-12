@@ -20,7 +20,8 @@ resource "google_service_account" "dns_vm" {
   depends_on = [google_project_service.this]
 }
 
-# The VM's only permission, on this one secret.
+# The VM's permissions: read this one secret, and write log entries (the daily
+# health check, see monitoring.tf).
 resource "google_secret_manager_secret_iam_member" "dns_vm_duckdns_token" {
   secret_id = google_secret_manager_secret.duckdns_token.id
   role      = "roles/secretmanager.secretAccessor"
@@ -38,4 +39,10 @@ resource "google_secret_manager_secret" "adguard_admin_password" {
   }
 
   depends_on = [google_project_service.this]
+}
+
+resource "google_project_iam_member" "dns_vm_log_writer" {
+  project = var.project_id
+  role    = "roles/logging.logWriter"
+  member  = google_service_account.dns_vm.member
 }

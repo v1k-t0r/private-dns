@@ -9,6 +9,10 @@ billing_account = "XXXXXX-XXXXXX-XXXXXX"
 #   dig +short -4 myip.opendns.com A @resolver1.opendns.com
 ssh_source_ranges = ["203.0.113.7/32"]
 
+# Monitoring (see monitoring.tf). Keep real values only in terraform.tfvars.
+alert_email        = "you@example.com"
+dns_check_hostname = "phone.myname.duckdns.org" # <client-id>.<dns_domain>
+
 # budget_amount = 1     # monthly, in the billing account's currency; alerts at 50% and 100%
 
 # Defaults shown; setting `labels` replaces them all (owner is always added).

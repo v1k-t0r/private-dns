@@ -77,6 +77,26 @@ variable "ssh_source_ranges" {
   }
 }
 
+variable "alert_email" {
+  description = "Where monitoring alerts go. Set only in the gitignored terraform.tfvars."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alert_email))
+    error_message = "Expected an e-mail address."
+  }
+}
+
+variable "dns_check_hostname" {
+  description = "Hostname the uptime check connects to on 853: a device name, <client-id>.<dns_domain> (e.g. phone.myname.duckdns.org). Set only in terraform.tfvars."
+  type        = string
+
+  validation {
+    condition     = can(regex("^([a-z0-9-]+\\.)+duckdns\\.org$", var.dns_check_hostname))
+    error_message = "Expected <client-id>.<name>.duckdns.org, lowercase."
+  }
+}
+
 variable "ssh_user" {
   description = "Login user created on the VM from the SSH key (used by Ansible)."
   type        = string
