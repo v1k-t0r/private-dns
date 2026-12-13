@@ -275,9 +275,10 @@ if it crashes, and OS updates never reboot it unattended. For the rest, you get 
 | Alert | Catches | How |
 |---|---|---|
 | *DoT port 853 unreachable* | VM down, AdGuard Home down, a bad deploy, billing suspended, **DuckDNS down or pointing elsewhere** | Uptime check from 3 regions every 5 min, by hostname (`dns_check_hostname`); fires when 2+ regions fail for 10 min |
-| *daily health check failed* | **Certificate renewal failing** (under 14 days left; certbot renews at 30), certificate or allow-list problems, AdGuard Home not answering | `dns-health-check` on the VM (a short shell script, `ansible/templates/dns-health-check.sh.j2`), daily: one real DoT query as your first device with `kdig`, verifying the certificate like Android, plus an expiry check with `openssl`. Writes to Cloud Logging (`dns-health`) with `gcloud`; an ERROR entry triggers the alert |
+| *daily health check failed* | **Certificate renewal failing** (under 14 days left; certbot renews at 30), certificate or allow-list problems, AdGuard Home not answering | `dns-health-check` on the VM (a short shell script, `ansible/templates/dns-health-check.sh.j2`), daily: one real DoT query as your first device with `kdig`, verifying the certificate like Android, plus an expiry check with `openssl`. Writes to Cloud Logging (`dns-health`) with `gcloud`; an ERROR entry triggers the alert, with the reason in the e-mail |
+| *reboot pending for &lt;packages&gt;* | An installed update (usually a kernel) waits for a reboot; DNS still works | The same daily check finds `/var/run/reboot-required` and logs a WARNING; the e-mail names the packages. Repeats daily until you `ssh ansible@<ip> sudo reboot` at a quiet time (about a minute without DNS) |
 
-Both cost nothing: uptime checks are free up to 1M executions a month per project (this is
+All cost nothing: uptime checks are free up to 1M executions a month per project (this is
 ~26k), and Google doesn't bill alerting before 2027-09-01; after that, uptime-metric policies
 stay free and log-match conditions return no billed points.
 
@@ -295,7 +296,8 @@ ssh ansible@$(make -s ip) 'sudo journalctl -u dns-health-check -n 3 -o cat; syst
 # Run it now (exit status 0 = healthy; the result is also logged)
 ssh ansible@$(make -s ip) sudo systemctl start dns-health-check
 
-# Its entries in Cloud Logging: INFO when healthy, ERROR triggers the alert
+# Its entries in Cloud Logging: INFO when healthy, WARNING when a reboot is pending,
+# ERROR when something is broken (each sends its own alert e-mail)
 gcloud logging read 'logName="projects/<PROJECT>/logs/dns-health"' --project=<PROJECT> --limit=5 --freshness=7d
 
 # Monitoring resources
@@ -328,7 +330,7 @@ during an outage, and back afterwards, is one tap instead of a trip through Sett
 | Rotate the admin password | `make adguard-password && make deploy` |
 | Add or remove a device | Edit `adguard_client_ids` in `local.yml`, then `make deploy` (see "Allowed devices") |
 | Rename the admin user | Change `adguard_admin_user` in `local.yml`, then `make deploy` (rewritten like a password reset) |
-| OS security updates | Automatic (unattended-upgrades) |
+| OS security updates | Automatic (unattended-upgrades), never rebooting on their own. You get a *reboot pending* e-mail naming the packages when one is needed: `ssh ansible@<ip> sudo reboot` |
 | AdGuard Home upgrade | Set `adguard_version` and `adguard_sha256` (from the release's `checksums.txt`), then `make deploy` |
 | Config changes | Edit `ansible/group_vars/all/main.yml` (shared) or `local.yml` (personal), `make check` to preview, then `make deploy` |
 | Costs | Console → Billing → *Reports* |

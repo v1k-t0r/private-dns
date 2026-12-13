@@ -83,16 +83,28 @@ resource "google_monitoring_alert_policy" "dot_down" {
 # Written daily by dns-health-check on the VM (ansible/templates/): ERROR when
 # the certificate has under 14 days left (renewal is failing) or a real DoT
 # query, made as a device would, fails.
+# The daily health check (ansible/templates/dns-health-check.sh.j2) logs INFO when
+# healthy, WARNING when only a reboot is pending, ERROR when something is broken.
+# A policy's severity is fixed, hence one policy per level. "$${...}" is a literal
+# "${...}" for Cloud Monitoring to fill in from the log entry.
+locals {
+  health_log = "logName=\"projects/${var.project_id}/logs/dns-health\""
+}
+
 resource "google_monitoring_alert_policy" "health_check" {
   display_name          = "private-dns: daily health check failed"
   combiner              = "OR"
+  severity              = "ERROR"
   notification_channels = [google_monitoring_notification_channel.email.id]
   user_labels           = local.labels
 
   conditions {
     display_name = "dns-health ERROR log entry"
     condition_matched_log {
-      filter = "logName=\"projects/${var.project_id}/logs/dns-health\" AND severity>=ERROR"
+      filter = "${local.health_log} AND severity>=ERROR"
+      label_extractors = {
+        message = "REGEXP_EXTRACT(textPayload, \"(.*)\")"
+      }
     }
   }
 
@@ -105,10 +117,54 @@ resource "google_monitoring_alert_policy" "health_check" {
 
   documentation {
     mime_type = "text/markdown"
+    subject   = "private-dns: daily health check failed"
     content   = <<-EOT
-      The VM's daily DNS health check failed; the log entry says why. Most likely the
-      certificate isn't renewing: on the VM, `sudo tail -50 /var/log/letsencrypt/letsencrypt.log`,
-      then `sudo certbot renew`. Re-run the check with `sudo systemctl start dns-health-check`.
+      **$${log.extracted_label.message}**
+
+      Most likely the certificate isn't renewing: on the VM,
+      `sudo tail -50 /var/log/letsencrypt/letsencrypt.log`, then `sudo certbot renew`.
+      Re-run the check with `sudo systemctl start dns-health-check`.
+    EOT
+  }
+
+  depends_on = [google_project_service.this]
+}
+
+resource "google_monitoring_alert_policy" "reboot_pending" {
+  display_name          = "private-dns: reboot pending"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [google_monitoring_notification_channel.email.id]
+  user_labels           = local.labels
+
+  conditions {
+    display_name = "dns-health WARNING log entry"
+    condition_matched_log {
+      filter = "${local.health_log} AND severity=WARNING"
+      # "DNS OK, but reboot pending for: pkg1 pkg2 (run: sudo reboot)" -> "pkg1 pkg2"
+      label_extractors = {
+        packages = "REGEXP_EXTRACT(textPayload, \"reboot pending for: ([^(]*[^( ])\")"
+      }
+    }
+  }
+
+  alert_strategy {
+    notification_rate_limit {
+      period = "3600s"
+    }
+    # The check runs daily, so this repeats daily until the reboot.
+    auto_close = "86400s"
+  }
+
+  documentation {
+    mime_type = "text/markdown"
+    subject   = "private-dns: reboot pending for $${log.extracted_label.packages}"
+    content   = <<-EOT
+      DNS works, but these updates take effect only after a reboot:
+      **$${log.extracted_label.packages}**
+
+      At a quiet time: `ssh ansible@<ip> sudo reboot` (about a minute without DNS).
+      This e-mail repeats daily until then.
     EOT
   }
 
