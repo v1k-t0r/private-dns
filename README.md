@@ -88,8 +88,8 @@ cp infra/terraform.tfvars.example infra/terraform.tfvars
 
 make label-project  # once: cost-allocation labels on the project itself
 make init           # first run: creates the state bucket (confirm with y), verifies the pinned provider
-make plan           # review: 20 to add (APIs, network, VM, service account and its permissions,
-                    # secrets, monitoring, budget), and Google's default RDP and SSH firewall
+make plan           # review: 35 to add (APIs, network, VM, service account and its permissions,
+                    # secrets, monitoring, budget, project tags), and Google's default RDP and SSH firewall
                     # rules imported and changed
 make apply          # applies exactly the reviewed plan
 make ip             # the static IP
@@ -137,6 +137,11 @@ Change them in `terraform.tfvars` (`labels`, `owner`). To group costs by them, u
 Billing → Reports → *Group by: Label*. Labels apply only to costs incurred after they're
 set. Firewall rules, enabled APIs, the service account and the budget can't carry labels,
 but they cost nothing.
+
+**Project tags**: the same keys and values (`labels` plus `owner`) are also created as
+tags and bound to the project (`infra/tags.tf`), so every resource in it inherits them,
+including those without labels. Billing reports and the billing export can group costs by
+them too.
 
 ## 3. DuckDNS name
 
